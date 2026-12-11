@@ -182,7 +182,166 @@ pub fn baseline(words: &[u64]) -> Result<Stats, MatError> {
 
 // ---- 待实现 ----
 
+/// 列计数器的二进制位平面数。
+///
+/// 行数上限是 `MAX_WORDS` = 2^20，任一列的计数都不超过 2^20，因此 21 个位平面
+/// （bit 0..=20）足以精确表示 64 路计数，既不会像窄整型那样被截断，也不会溢出。
+const PLANES: usize = 21;
+
+/// 把一行掩码累加进位切片的列计数器。
+///
+/// `planes[k]` 的第 c 位是第 c 列计数的第 k 个二进制位。一行的 64 个“置位”就是
+/// 要往 64 路计数各加 1：把这行本身当作进位输入，逐平面做 `&`/`^` 的 ripple 进位。
+/// 这样每行只需一条很短的进位链，而不是先展开 64 列的中间结果再逐列自增。
+#[inline(always)]
+fn add_row(planes: &mut [u64; PLANES], w: u64) {
+    let mut carry = w;
+    macro_rules! step {
+        ($i:expr) => {{
+            let next = planes[$i] & carry;
+            planes[$i] ^= carry;
+            carry = next;
+        }};
+    }
+    step!(0);
+    step!(1);
+    step!(2);
+    step!(3);
+    step!(4);
+    step!(5);
+    step!(6);
+    step!(7);
+    step!(8);
+    step!(9);
+    step!(10);
+    step!(11);
+    step!(12);
+    step!(13);
+    step!(14);
+    step!(15);
+    step!(16);
+    step!(17);
+    step!(18);
+    step!(19);
+    step!(20);
+    let _ = carry;
+}
+
+/// 把 `src` 累加进 `dst`：`src` 的第 i 个平面携带权重 2^i，从第 i 个平面起做进位。
+#[inline(always)]
+fn merge_planes(dst: &mut [u64; PLANES], src: &[u64; PLANES]) {
+    for i in 0..PLANES {
+        let mut carry = src[i];
+        let mut j = i;
+        while j < PLANES && carry != 0 {
+            let next = dst[j] & carry;
+            dst[j] ^= carry;
+            carry = next;
+            j += 1;
+        }
+    }
+}
+
+/// 把位切片的列计数还原成 64 个列计数并汇总结论。
+#[inline(always)]
+fn finish(planes: &[u64; PLANES], rows: usize, pop_max: u32, full_rows: u64) -> Stats {
+    let n = rows as u64;
+    let mut col_full: u32 = 0;
+    let mut col_zero: u32 = 0;
+    let mut col_min: u32 = u32::MAX;
+    let mut col_max: u32 = 0;
+    let mut pop_sum: u64 = 0;
+    for c in 0..64 {
+        let mut v: u64 = 0;
+        for k in 0..PLANES {
+            v |= ((planes[k] >> c) & 1) << k;
+        }
+        pop_sum += v;
+        if v == n {
+            col_full += 1;
+        }
+        if v == 0 {
+            col_zero += 1;
+        }
+        if v < col_min as u64 {
+            col_min = v as u32;
+        }
+        if v > col_max as u64 {
+            col_max = v as u32;
+        }
+    }
+    Stats {
+        rows: n,
+        pop_sum,
+        pop_max,
+        full_rows,
+        col_full,
+        col_zero,
+        col_min,
+        col_max,
+    }
+}
+
 /// 一次扫过全部行给出统计结论；空输入与超过上限返回对应错误。
+///
+/// 全程只使用栈上的定长数组（4 组各 21 个 u64 的位平面，外加还原时的 64 路计数），
+/// 单次调用零堆分配，额外内存与行数无关；函数无内部可变状态，可并发调用。
 pub fn bitmat_stats(words: &[u64]) -> Result<Stats, MatError> {
-    todo!()
+    let n = words.len();
+    if n == 0 {
+        return Err(MatError::Empty);
+    }
+    if n > MAX_WORDS {
+        return Err(MatError::TooLong);
+    }
+
+    // 4 路独立累加器打断跨行的进位依赖链；每路只承担四分之一的行，最后按权重归并。
+    let mut acc = [[0u64; PLANES]; 4];
+    let mut pop_max: u32 = 0;
+    let mut full_rows: u64 = 0;
+
+    let mut it = words.chunks_exact(4);
+    for ch in &mut it {
+        let w0 = ch[0];
+        pop_max = pop_max.max(w0.count_ones());
+        if w0 == u64::MAX {
+            full_rows += 1;
+        }
+        add_row(&mut acc[0], w0);
+
+        let w1 = ch[1];
+        pop_max = pop_max.max(w1.count_ones());
+        if w1 == u64::MAX {
+            full_rows += 1;
+        }
+        add_row(&mut acc[1], w1);
+
+        let w2 = ch[2];
+        pop_max = pop_max.max(w2.count_ones());
+        if w2 == u64::MAX {
+            full_rows += 1;
+        }
+        add_row(&mut acc[2], w2);
+
+        let w3 = ch[3];
+        pop_max = pop_max.max(w3.count_ones());
+        if w3 == u64::MAX {
+            full_rows += 1;
+        }
+        add_row(&mut acc[3], w3);
+    }
+    for &w in it.remainder() {
+        pop_max = pop_max.max(w.count_ones());
+        if w == u64::MAX {
+            full_rows += 1;
+        }
+        add_row(&mut acc[0], w);
+    }
+
+    for j in 1..4 {
+        let src = acc[j];
+        merge_planes(&mut acc[0], &src);
+    }
+
+    Ok(finish(&acc[0], n, pop_max, full_rows))
 }
